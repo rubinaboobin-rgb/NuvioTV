@@ -7,22 +7,43 @@ import org.junit.Test
 class ImdbRatingVisibilityTest {
 
     @Test
-    fun `home visibility hides or shows all home imdb ratings`() {
+    fun `overall visibility controls home and standard detail ratings`() {
         assertTrue(HomeImdbRatingsVisibility.SHOW_ALL.showRatings)
         assertFalse(HomeImdbRatingsVisibility.HIDE_ALL.showRatings)
+
+        assertTrue(
+            HomeImdbRatingsVisibility.SHOW_ALL.showStandardDetailRatings(
+                isMdbListActive = false
+            )
+        )
+        assertFalse(
+            HomeImdbRatingsVisibility.HIDE_ALL.showStandardDetailRatings(
+                isMdbListActive = false
+            )
+        )
     }
 
     @Test
-    fun `detail visibility keeps title ratings while hiding episode ratings`() {
-        assertTrue(DetailImdbRatingsVisibility.SHOW_ALL.showTitleRatings)
+    fun `active mdblist takes priority over overall detail visibility`() {
+        assertFalse(
+            HomeImdbRatingsVisibility.SHOW_ALL.showStandardDetailRatings(
+                isMdbListActive = true
+            )
+        )
+        assertFalse(
+            HomeImdbRatingsVisibility.HIDE_ALL.showStandardDetailRatings(
+                isMdbListActive = true
+            )
+        )
+    }
+
+    @Test
+    fun `episode visibility preserves the title and episode settings`() {
         assertTrue(DetailImdbRatingsVisibility.SHOW_ALL.showEpisodeRatings)
-
-        assertTrue(DetailImdbRatingsVisibility.HIDE_UNWATCHED_EPISODES.showTitleRatings)
         assertTrue(DetailImdbRatingsVisibility.HIDE_UNWATCHED_EPISODES.showEpisodeRatings)
-
-        assertTrue(DetailImdbRatingsVisibility.HIDE_EPISODES.showTitleRatings)
         assertFalse(DetailImdbRatingsVisibility.HIDE_EPISODES.showEpisodeRatings)
 
+        assertTrue(DetailImdbRatingsVisibility.HIDE_EPISODES.showTitleRatings)
         assertFalse(DetailImdbRatingsVisibility.HIDE_ALL.showTitleRatings)
         assertFalse(DetailImdbRatingsVisibility.HIDE_ALL.showEpisodeRatings)
     }

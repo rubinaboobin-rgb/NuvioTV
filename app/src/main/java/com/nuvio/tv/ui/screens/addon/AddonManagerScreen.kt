@@ -1,5 +1,6 @@
 package com.nuvio.tv.ui.screens.addon
 
+import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
 
 import android.graphics.Bitmap
@@ -47,6 +48,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -55,11 +57,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.animation.animateColorAsState
@@ -69,40 +73,51 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Popup
-import androidx.compose.ui.window.PopupProperties
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
-import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.tv.material3.Border
 import androidx.tv.material3.Button
 import androidx.tv.material3.ButtonDefaults
 import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Icon
+import androidx.tv.material3.LocalTextStyle
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Switch
 import androidx.tv.material3.SwitchDefaults
 import androidx.tv.material3.Text
 import com.nuvio.tv.domain.model.Addon
-import com.nuvio.tv.domain.model.CatalogDescriptor
 import com.nuvio.tv.domain.model.ExperienceMode
 import com.nuvio.tv.ui.components.LoadingIndicator
+import com.nuvio.tv.ui.components.NuvioDialog
+import com.nuvio.tv.ui.util.contentTextDirection
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import kotlinx.coroutines.launch
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.TextStyle
 import com.nuvio.tv.R
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.map
@@ -110,6 +125,11 @@ import kotlinx.coroutines.flow.map
 private sealed interface AddonExperienceModeState {
     data object Loading : AddonExperienceModeState
     data class Loaded(val mode: ExperienceMode?) : AddonExperienceModeState
+}
+
+private enum class AddonManagerFocusTarget {
+    CatalogOrder,
+    Collections
 }
 
 @OptIn(ExperimentalTvMaterial3Api::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
@@ -123,6 +143,10 @@ fun AddonManagerScreen(
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val firstAddonToggleFocusRequester = remember { FocusRequester() }
+    val catalogOrderFocusRequester = remember { FocusRequester() }
+    val collectionsFocusRequester = remember { FocusRequester() }
+    var pendingFocusRestore by rememberSaveable { mutableStateOf<AddonManagerFocusTarget?>(null) }
+    val listState = rememberLazyListState()
     val experienceModeState by remember(viewModel) {
         viewModel.experienceMode.map<ExperienceMode?, AddonExperienceModeState> {
             AddonExperienceModeState.Loaded(it)
@@ -147,9 +171,14 @@ fun AddonManagerScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
     val surfaceFocusRequester = remember { FocusRequester() }
+    val manageFromPhoneFocusRequester = remember { FocusRequester() }
     val installButtonFocusRequester = remember { FocusRequester() }
     val textFieldFocusRequester = remember { FocusRequester() }
+    val deleteDialogFocusRequester = remember { FocusRequester() }
     var isEditing by remember { mutableStateOf(false) }
+    var addonUrlPendingDeletion by remember { mutableStateOf<String?>(null) }
+    var restoreManageFromPhoneFocus by remember { mutableStateOf(false) }
+    var hasHandledInitialFocusState by remember { mutableStateOf(false) }
     val hasHomeVisibleCatalogs = remember(uiState.installedAddons) {
         uiState.installedAddons.any { addon ->
             addon.enabled && addon.catalogs.any { catalog -> !catalog.isSearchOnlyCatalog() }
@@ -192,13 +221,45 @@ fun AddonManagerScreen(
     val requestInputBarFocus = {
         coroutineScope.launch {
             repeat(2) { withFrameNanos { } }
-            runCatching { surfaceFocusRequester.requestFocus() }
+            if (pendingFocusRestore == null) {
+                runCatching { surfaceFocusRequester.requestFocus() }
+            }
         }
     }
 
-    LaunchedEffect(uiState.isQrModeActive, uiState.pendingChange, isEditing) {
-        if (!uiState.isQrModeActive && uiState.pendingChange == null && !isEditing) {
-            requestInputBarFocus()
+    val requestManageFromPhoneFocus = {
+        coroutineScope.launch {
+            repeat(2) { withFrameNanos { } }
+            runCatching { manageFromPhoneFocusRequester.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(uiState.isQrModeActive, uiState.pendingChange, addonUrlPendingDeletion) {
+        if (uiState.isQrModeActive) {
+            restoreManageFromPhoneFocus = true
+        }
+        if (!hasHandledInitialFocusState) {
+            hasHandledInitialFocusState = true
+            return@LaunchedEffect
+        }
+        if (pendingFocusRestore == null &&
+            !uiState.isQrModeActive &&
+            uiState.pendingChange == null &&
+            !isEditing &&
+            addonUrlPendingDeletion == null
+        ) {
+            if (restoreManageFromPhoneFocus) {
+                requestManageFromPhoneFocus()
+            } else {
+                requestInputBarFocus()
+            }
+        }
+    }
+
+    LaunchedEffect(addonUrlPendingDeletion) {
+        if (addonUrlPendingDeletion != null) {
+            repeat(2) { withFrameNanos { } }
+            runCatching { deleteDialogFocusRequester.requestFocus() }
         }
     }
 
@@ -209,14 +270,36 @@ fun AddonManagerScreen(
         }
     }
 
-    DisposableEffect(lifecycleOwner, uiState.isQrModeActive, uiState.pendingChange, isEditing) {
+    DisposableEffect(
+        lifecycleOwner,
+        uiState.isQrModeActive,
+        uiState.pendingChange,
+        addonUrlPendingDeletion,
+        pendingFocusRestore
+    ) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME &&
-                !uiState.isQrModeActive &&
-                uiState.pendingChange == null &&
-                !isEditing
-            ) {
-                requestInputBarFocus()
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val focusRequester = when (pendingFocusRestore) {
+                    AddonManagerFocusTarget.CatalogOrder -> catalogOrderFocusRequester
+                    AddonManagerFocusTarget.Collections -> collectionsFocusRequester
+                    else -> null
+                }
+                if (focusRequester != null) {
+                    coroutineScope.launch {
+                        repeat(2) { withFrameNanos { } }
+                        if (focusRequester.requestFocus()) {
+                            pendingFocusRestore = null
+                        }
+                    }
+                } else if (
+                    restoreManageFromPhoneFocus &&
+                    !uiState.isQrModeActive &&
+                    uiState.pendingChange == null &&
+                    !isEditing &&
+                    addonUrlPendingDeletion == null
+                ) {
+                    requestManageFromPhoneFocus()
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -234,9 +317,19 @@ fun AddonManagerScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .background(NuvioTheme.colors.Background)
     ) {
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            state = listState,
+            modifier = Modifier
+                .fillMaxSize()
+                .focusRestorer(
+                    when (pendingFocusRestore) {
+                        AddonManagerFocusTarget.CatalogOrder -> catalogOrderFocusRequester
+                        AddonManagerFocusTarget.Collections -> collectionsFocusRequester
+                        null -> surfaceFocusRequester
+                    }
+                ),
             contentPadding = PaddingValues(horizontal = 36.dp, vertical = 28.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
@@ -277,8 +370,8 @@ fun AddonManagerScreen(
                         Column(modifier = Modifier.padding(20.dp)) {
                             Text(
                                 text = stringResource(R.string.addon_install_title),
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                color = NuvioTheme.colors.TextPrimary
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold, textDirection = TextDirection.Content),
+                                color = NuvioTheme.colors.TextPrimary,
                             )
                             Spacer(modifier = Modifier.height(NuvioTheme.spacing.md))
                             Row(
@@ -302,7 +395,7 @@ fun AddonManagerScreen(
                                             shape = RoundedCornerShape(NuvioTheme.radii.md)
                                         ),
                                         focusedBorder = Border(
-                                            border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                                            border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
                                             shape = RoundedCornerShape(NuvioTheme.radii.md)
                                         )
                                     ),
@@ -310,46 +403,49 @@ fun AddonManagerScreen(
                                     scale = ClickableSurfaceDefaults.scale(focusedScale = 1f)
                                 ) {
                                     Box(modifier = Modifier.padding(NuvioTheme.spacing.md)) {
-                                        BasicTextField(
-                                            value = uiState.installUrl,
-                                            onValueChange = viewModel::onInstallUrlChange,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .focusRequester(textFieldFocusRequester)
-                                                .onFocusChanged {
-                                                    if (!it.isFocused && isEditing) {
+                                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                            BasicTextField(
+                                                value = uiState.installUrl,
+                                                onValueChange = viewModel::onInstallUrlChange,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .focusRequester(textFieldFocusRequester)
+                                                    .onFocusChanged {
+                                                        if (!it.isFocused && isEditing) {
+                                                            isEditing = false
+                                                            keyboardController?.hide()
+                                                        }
+                                                    },
+                                                singleLine = true,
+                                                keyboardOptions = KeyboardOptions(
+                                                    keyboardType = KeyboardType.Uri,
+                                                    imeAction = ImeAction.Done
+                                                ),
+                                                keyboardActions = KeyboardActions(
+                                                    onDone = {
+                                                        viewModel.installAddon()
                                                         isEditing = false
                                                         keyboardController?.hide()
+                                                        installButtonFocusRequester.requestFocus()
                                                     }
-                                                },
-                                            singleLine = true,
-                                            keyboardOptions = KeyboardOptions(
-                                                keyboardType = KeyboardType.Uri,
-                                                imeAction = ImeAction.Done
-                                            ),
-                                            keyboardActions = KeyboardActions(
-                                                onDone = {
-                                                    viewModel.installAddon()
-                                                    isEditing = false
-                                                    keyboardController?.hide()
-                                                    installButtonFocusRequester.requestFocus()
+                                                ),
+                                                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                                    color = NuvioTheme.colors.TextPrimary,
+                                                textDirection = TextDirection.Content
+                                                ),
+                                                cursorBrush = SolidColor(if (isEditing) NuvioTheme.colors.Primary else Color.Transparent),
+                                                decorationBox = { innerTextField ->
+                                                    if (uiState.installUrl.isEmpty()) {
+                                                        Text(
+                                                            text = stringResource(R.string.addon_install_placeholder),
+                                                            style = MaterialTheme.typography.bodyMedium,
+                                                            color = NuvioTheme.colors.TextTertiary
+                                                        )
+                                                    }
+                                                    innerTextField()
                                                 }
-                                            ),
-                                            textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                                color = NuvioTheme.colors.TextPrimary
-                                            ),
-                                            cursorBrush = SolidColor(if (isEditing) NuvioTheme.colors.Primary else Color.Transparent),
-                                            decorationBox = { innerTextField ->
-                                                if (uiState.installUrl.isEmpty()) {
-                                                    Text(
-                                                        text = stringResource(R.string.addon_install_placeholder),
-                                                        style = MaterialTheme.typography.bodyMedium,
-                                                        color = NuvioTheme.colors.TextTertiary
-                                                    )
-                                                }
-                                                innerTextField()
-                                            }
-                                        )
+                                            )
+                                        }
                                     }
                                 }
 
@@ -361,7 +457,9 @@ fun AddonManagerScreen(
                                         installButtonFocusRequester.requestFocus()
                                     },
                                     enabled = !uiState.isInstalling,
-                                    modifier = Modifier.focusRequester(installButtonFocusRequester),
+                                    modifier = Modifier
+                                        .focusRequester(installButtonFocusRequester)
+                                        .semantics { role = Role.Button },
                                     colors = ButtonDefaults.colors(
                                         containerColor = NuvioTheme.colors.BackgroundCard,
                                         contentColor = NuvioTheme.colors.TextPrimary,
@@ -391,19 +489,41 @@ fun AddonManagerScreen(
             item {
                 ManageFromPhoneCard(
                     subtitle = manageFromPhoneSubtitle,
-                    onClick = { viewModel.startQrMode(webConfigMode) }
+                    onClick = { viewModel.startQrMode(webConfigMode) },
+                    focusRequester = manageFromPhoneFocusRequester,
+                    onFocusChanged = { isFocused ->
+                        if (
+                            !isFocused &&
+                            !uiState.isQrModeActive &&
+                            uiState.pendingChange == null
+                        ) {
+                            restoreManageFromPhoneFocus = false
+                        }
+                    }
                 )
             }
 
             if (!viewModel.isReadOnly && !isEssential && hasHomeVisibleCatalogs) {
                 item {
-                    CatalogOrderEntryCard(onClick = onNavigateToCatalogOrder)
+                    CatalogOrderEntryCard(
+                        onClick = {
+                            pendingFocusRestore = AddonManagerFocusTarget.CatalogOrder
+                            onNavigateToCatalogOrder()
+                        },
+                        focusRequester = catalogOrderFocusRequester
+                    )
                 }
             }
 
             if (!isEssential) {
                 item {
-                    CollectionsEntryCard(onClick = onNavigateToCollections)
+                    CollectionsEntryCard(
+                        onClick = {
+                            pendingFocusRestore = AddonManagerFocusTarget.Collections
+                            onNavigateToCollections()
+                        },
+                        focusRequester = collectionsFocusRequester
+                    )
                 }
             }
 
@@ -427,8 +547,8 @@ fun AddonManagerScreen(
                 ) {
                     Text(
                         text = stringResource(R.string.addon_installed_section),
-                        style = MaterialTheme.typography.titleLarge,
-                        color = NuvioTheme.colors.TextPrimary
+                        style = MaterialTheme.typography.titleLarge.copy(textDirection = TextDirection.Content),
+                        color = NuvioTheme.colors.TextPrimary,
                     )
                     Spacer(modifier = Modifier.width(NuvioTheme.spacing.md))
                     if (uiState.isLoading && uiState.installedAddons.isEmpty()) {
@@ -470,7 +590,7 @@ fun AddonManagerScreen(
                                 bringIntoViewRequester.bringIntoView()
                             }
                         },
-                        onRemove = { viewModel.removeAddon(addon.baseUrl) },
+                        onRemove = { addonUrlPendingDeletion = addon.baseUrl },
                         onEnabledChange = { enabled -> viewModel.setAddonEnabled(addon.baseUrl, enabled) },
                         isReadOnly = viewModel.isReadOnly,
                         showReorder = !isEssential,
@@ -480,9 +600,8 @@ fun AddonManagerScreen(
             }
         }
 
-        // QR Code overlay — Popup renders above the entire screen
-        if (uiState.isQrModeActive) {
-            Popup(properties = PopupProperties(focusable = true)) {
+        if (uiState.isQrModeActive || uiState.pendingChange != null) {
+            if (uiState.isQrModeActive) {
                 QrCodeOverlay(
                     qrBitmap = uiState.qrCodeBitmap,
                     serverUrl = uiState.serverUrl,
@@ -491,17 +610,44 @@ fun AddonManagerScreen(
                     hasPendingChange = uiState.pendingChange != null
                 )
             }
+
+            uiState.pendingChange?.let { pending ->
+                ConfirmAddonChangesDialog(
+                    pendingChange = pending,
+                    onConfirm = viewModel::confirmPendingChange,
+                    onReject = viewModel::rejectPendingChange
+                )
+            }
         }
 
-        // Confirmation dialog overlay
-        if (uiState.pendingChange != null) {
-            Popup(properties = PopupProperties(focusable = true)) {
-                uiState.pendingChange?.let { pending ->
-                    ConfirmAddonChangesDialog(
-                        pendingChange = pending,
-                        onConfirm = viewModel::confirmPendingChange,
-                        onReject = viewModel::rejectPendingChange
-                    )
+        addonUrlPendingDeletion?.let { addonUrl ->
+            NuvioDialog(
+                onDismiss = { addonUrlPendingDeletion = null },
+                title = stringResource(R.string.addon_delete_confirm_title),
+                subtitle = stringResource(R.string.addon_delete_confirm_message),
+                suppressFirstKeyUp = false
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md, Alignment.End)
+                ) {
+                    Button(
+                        onClick = { addonUrlPendingDeletion = null },
+                        modifier = Modifier
+                            .focusRequester(deleteDialogFocusRequester)
+                            .semantics { role = Role.Button }
+                    ) {
+                        Text(stringResource(R.string.addon_delete_no))
+                    }
+                    Button(
+                        onClick = {
+                            viewModel.removeAddon(addonUrl)
+                            addonUrlPendingDeletion = null
+                        },
+                        modifier = Modifier.semantics { role = Role.Button }
+                    ) {
+                        Text(stringResource(R.string.addon_delete_yes))
+                    }
                 }
             }
         }
@@ -535,9 +681,9 @@ internal fun AddonMessageOverlay(
                 onClick = { },
                 colors = ClickableSurfaceDefaults.colors(
                     containerColor = if (isError) {
-                        Color(0xFFC62828).copy(alpha = 0.92f)
+                        NuvioPrimitives.red600.copy(alpha = 0.92f)
                     } else {
-                        Color(0xFF2E7D32).copy(alpha = 0.92f)
+                        NuvioPrimitives.green700.copy(alpha = 0.92f)
                     }
                 ),
                 shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(NuvioTheme.radii.md))
@@ -567,7 +713,9 @@ internal fun AddonMessageOverlay(
 @Composable
 private fun ManageFromPhoneCard(
     subtitle: String,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    focusRequester: FocusRequester,
+    onFocusChanged: (Boolean) -> Unit
 ) {
     var isFocused by remember { mutableStateOf(false) }
 
@@ -575,14 +723,19 @@ private fun ManageFromPhoneCard(
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
-            .onFocusChanged { isFocused = it.isFocused },
+            .focusRequester(focusRequester)
+            .onFocusChanged {
+                isFocused = it.isFocused
+                onFocusChanged(it.isFocused)
+            }
+            .semantics { role = Role.Button },
         colors = ClickableSurfaceDefaults.colors(
             containerColor = NuvioTheme.colors.BackgroundCard,
             focusedContainerColor = NuvioTheme.colors.FocusBackground
         ),
         border = ClickableSurfaceDefaults.border(
             focusedBorder = Border(
-                border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
                 shape = RoundedCornerShape(18.dp)
             )
         ),
@@ -607,8 +760,8 @@ private fun ManageFromPhoneCard(
                 Column {
                     Text(
                         text = stringResource(R.string.addon_manage_from_phone_title),
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = NuvioTheme.colors.TextPrimary
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold, textDirection = TextDirection.Content),
+                        color = NuvioTheme.colors.TextPrimary,
                     )
                     Text(
                         text = subtitle,
@@ -629,21 +782,26 @@ private fun ManageFromPhoneCard(
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun CatalogOrderEntryCard(onClick: () -> Unit) {
+private fun CatalogOrderEntryCard(
+    onClick: () -> Unit,
+    focusRequester: FocusRequester
+) {
     var isFocused by remember { mutableStateOf(false) }
 
     Surface(
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
-            .onFocusChanged { isFocused = it.isFocused },
+            .focusRequester(focusRequester)
+            .onFocusChanged { isFocused = it.isFocused }
+            .semantics { role = Role.Button },
         colors = ClickableSurfaceDefaults.colors(
             containerColor = NuvioTheme.colors.BackgroundCard,
             focusedContainerColor = NuvioTheme.colors.FocusBackground
         ),
         border = ClickableSurfaceDefaults.border(
             focusedBorder = Border(
-                border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
                 shape = RoundedCornerShape(18.dp)
             )
         ),
@@ -668,8 +826,8 @@ private fun CatalogOrderEntryCard(onClick: () -> Unit) {
                 Column {
                     Text(
                         text = stringResource(R.string.addon_reorder_title),
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = NuvioTheme.colors.TextPrimary
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold, textDirection = TextDirection.Content),
+                        color = NuvioTheme.colors.TextPrimary,
                     )
                     Text(
                         text = stringResource(R.string.addon_reorder_subtitle),
@@ -679,7 +837,7 @@ private fun CatalogOrderEntryCard(onClick: () -> Unit) {
                 }
             }
             Icon(
-                imageVector = Icons.Default.ChevronRight,
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                 contentDescription = null,
                 modifier = Modifier.size(20.dp),
                 tint = NuvioTheme.colors.TextSecondary
@@ -690,21 +848,26 @@ private fun CatalogOrderEntryCard(onClick: () -> Unit) {
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun CollectionsEntryCard(onClick: () -> Unit) {
+private fun CollectionsEntryCard(
+    onClick: () -> Unit,
+    focusRequester: FocusRequester
+) {
     var isFocused by remember { mutableStateOf(false) }
 
     Surface(
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
-            .onFocusChanged { isFocused = it.isFocused },
+            .focusRequester(focusRequester)
+            .onFocusChanged { isFocused = it.isFocused }
+            .semantics { role = Role.Button },
         colors = ClickableSurfaceDefaults.colors(
             containerColor = NuvioTheme.colors.BackgroundCard,
             focusedContainerColor = NuvioTheme.colors.FocusBackground
         ),
         border = ClickableSurfaceDefaults.border(
             focusedBorder = Border(
-                border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
                 shape = RoundedCornerShape(18.dp)
             )
         ),
@@ -729,8 +892,8 @@ private fun CollectionsEntryCard(onClick: () -> Unit) {
                 Column {
                     Text(
                         text = stringResource(R.string.collections_card_title),
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = NuvioTheme.colors.TextPrimary
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold, textDirection = TextDirection.Content),
+                        color = NuvioTheme.colors.TextPrimary,
                     )
                     Text(
                         text = stringResource(R.string.collections_card_subtitle),
@@ -740,7 +903,7 @@ private fun CollectionsEntryCard(onClick: () -> Unit) {
                 }
             }
             Icon(
-                imageVector = Icons.Default.ChevronRight,
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                 contentDescription = null,
                 modifier = Modifier.size(20.dp),
                 tint = NuvioTheme.colors.TextSecondary
@@ -762,14 +925,15 @@ private fun RefreshAddonsEntryCard(
         onClick = onClick,
         modifier = modifier
             .fillMaxWidth()
-            .onFocusChanged { isFocused = it.isFocused },
+            .onFocusChanged { isFocused = it.isFocused }
+            .semantics { role = Role.Button },
         colors = ClickableSurfaceDefaults.colors(
             containerColor = NuvioTheme.colors.BackgroundCard,
             focusedContainerColor = NuvioTheme.colors.FocusBackground
         ),
         border = ClickableSurfaceDefaults.border(
             focusedBorder = Border(
-                border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
                 shape = RoundedCornerShape(18.dp)
             )
         ),
@@ -794,8 +958,8 @@ private fun RefreshAddonsEntryCard(
                 Column {
                     Text(
                         text = stringResource(R.string.addon_refresh_action),
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = NuvioTheme.colors.TextPrimary
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold, textDirection = TextDirection.Content),
+                        color = NuvioTheme.colors.TextPrimary,
                     )
                     Text(
                         text = subtitle,
@@ -822,7 +986,8 @@ internal fun QrCodeOverlay(
     instruction: String,
     onClose: () -> Unit,
     hasPendingChange: Boolean = false,
-    qrSize: Dp = 220.dp
+    qrSize: Dp = 220.dp,
+    modifier: Modifier = Modifier
 ) {
     val focusRequester = remember { FocusRequester() }
 
@@ -835,7 +1000,7 @@ internal fun QrCodeOverlay(
     BackHandler { onClose() }
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.85f)),
         contentAlignment = Alignment.Center
@@ -876,14 +1041,16 @@ internal fun QrCodeOverlay(
 
             Surface(
                 onClick = onClose,
-                modifier = Modifier.focusRequester(focusRequester),
+                modifier = Modifier
+                    .focusRequester(focusRequester)
+                    .semantics { role = Role.Button },
                 colors = ClickableSurfaceDefaults.colors(
                     containerColor = NuvioTheme.colors.Surface,
                     focusedContainerColor = NuvioTheme.colors.FocusBackground
                 ),
                 border = ClickableSurfaceDefaults.border(
                     focusedBorder = Border(
-                        border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                        border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
                         shape = RoundedCornerShape(50)
                     )
                 ),
@@ -903,7 +1070,8 @@ internal fun QrCodeOverlay(
                     Spacer(modifier = Modifier.width(NuvioTheme.spacing.sm))
                     Text(
                         text = stringResource(R.string.addon_qr_close),
-                        color = NuvioTheme.colors.TextPrimary
+                        color = NuvioTheme.colors.TextPrimary,
+                        style = LocalTextStyle.current.copy(textDirection = TextDirection.Content),
                     )
                 }
             }
@@ -949,8 +1117,8 @@ internal fun ConfirmAddonChangesDialog(
             ) {
                 Text(
                     text = stringResource(R.string.addon_confirm_title),
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = NuvioTheme.colors.TextPrimary
+                    style = MaterialTheme.typography.headlineSmall.copy(textDirection = TextDirection.Content),
+                    color = NuvioTheme.colors.TextPrimary,
                 )
 
                 Spacer(modifier = Modifier.height(NuvioTheme.spacing.lg))
@@ -1139,13 +1307,14 @@ internal fun ConfirmAddonChangesDialog(
                     ) {
                         Surface(
                             onClick = onReject,
+                            modifier = Modifier.semantics { role = Role.Button },
                             colors = ClickableSurfaceDefaults.colors(
                                 containerColor = NuvioTheme.colors.Surface,
                                 focusedContainerColor = NuvioTheme.colors.FocusBackground
                             ),
                             border = ClickableSurfaceDefaults.border(
                                 focusedBorder = Border(
-                                    border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                                    border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
                                     shape = RoundedCornerShape(50)
                                 )
                             ),
@@ -1164,21 +1333,24 @@ internal fun ConfirmAddonChangesDialog(
                                 Spacer(modifier = Modifier.width(NuvioTheme.spacing.sm))
                                 Text(
                                     text = stringResource(R.string.addon_confirm_reject),
-                                    color = NuvioTheme.colors.TextPrimary
+                                    color = NuvioTheme.colors.TextPrimary,
+                                    style = LocalTextStyle.current.copy(textDirection = TextDirection.Content),
                                 )
                             }
                         }
 
                         Surface(
                             onClick = onConfirm,
-                            modifier = Modifier.focusRequester(focusRequester),
+                            modifier = Modifier
+                                .focusRequester(focusRequester)
+                                .semantics { role = Role.Button },
                             colors = ClickableSurfaceDefaults.colors(
                                 containerColor = NuvioTheme.colors.Secondary,
                                 focusedContainerColor = NuvioTheme.colors.SecondaryVariant
                             ),
                             border = ClickableSurfaceDefaults.border(
                                 focusedBorder = Border(
-                                    border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                                    border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
                                     shape = RoundedCornerShape(50)
                                 )
                             ),
@@ -1224,7 +1396,7 @@ private fun AddonCard(
             ),
             border = ClickableSurfaceDefaults.border(
                 focusedBorder = Border(
-                    border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                    border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
                     shape = RoundedCornerShape(NuvioTheme.radii.md)
                 )
             ),
@@ -1286,8 +1458,8 @@ private fun AddonCardContent(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = addon.displayName,
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                    color = NuvioTheme.colors.TextPrimary
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold, textDirection = TextDirection.Content),
+                    color = NuvioTheme.colors.TextPrimary,
                 )
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1310,6 +1482,9 @@ private fun AddonCardContent(
                 }
             }
             if (!isReadOnly) {
+                // The card carries the name as visible text, but the toggle is its own node, so
+                // without this a screen reader hears only "switch, on".
+                val toggleLabel = stringResource(R.string.cd_enable_addon, addon.displayName)
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm),
                     verticalAlignment = Alignment.CenterVertically
@@ -1317,14 +1492,19 @@ private fun AddonCardContent(
                     Surface(
                         onClick = { onEnabledChange(!addon.enabled) },
                         modifier = Modifier
-                            .focusRequester(toggleFocusRequester ?: remember { FocusRequester() }),
+                            .focusRequester(toggleFocusRequester ?: remember { FocusRequester() })
+                            .semantics {
+                                role = Role.Switch
+                                contentDescription = toggleLabel
+                                toggleableState = if (addon.enabled) ToggleableState.On else ToggleableState.Off
+                            },
                         colors = ClickableSurfaceDefaults.colors(
                             containerColor = Color.Transparent,
                             focusedContainerColor = NuvioTheme.colors.FocusBackground
                         ),
                         border = ClickableSurfaceDefaults.border(
                             focusedBorder = Border(
-                                border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                                border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
                                 shape = RoundedCornerShape(NuvioTheme.radii.md)
                             )
                         ),
@@ -1349,6 +1529,7 @@ private fun AddonCardContent(
                         Button(
                             onClick = onMoveUp,
                             enabled = canMoveUp,
+                            modifier = Modifier.semantics { role = Role.Button },
                             colors = ButtonDefaults.colors(
                                 containerColor = NuvioTheme.colors.BackgroundCard,
                                 contentColor = NuvioTheme.colors.TextSecondary,
@@ -1362,6 +1543,7 @@ private fun AddonCardContent(
                         Button(
                             onClick = onMoveDown,
                             enabled = canMoveDown,
+                            modifier = Modifier.semantics { role = Role.Button },
                             colors = ButtonDefaults.colors(
                                 containerColor = NuvioTheme.colors.BackgroundCard,
                                 contentColor = NuvioTheme.colors.TextSecondary,
@@ -1375,6 +1557,7 @@ private fun AddonCardContent(
                     }
                     Button(
                         onClick = onRemove,
+                        modifier = Modifier.semantics { role = Role.Button },
                         colors = ButtonDefaults.colors(
                             containerColor = NuvioTheme.colors.BackgroundCard,
                             contentColor = NuvioTheme.colors.TextSecondary,
@@ -1393,7 +1576,9 @@ private fun AddonCardContent(
             Spacer(modifier = Modifier.height(NuvioTheme.spacing.sm))
             Text(
                 text = addon.description ?: "",
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    textDirection = (addon.description ?: "").contentTextDirection()
+                ),
                 color = NuvioTheme.colors.TextSecondary
             )
         }
@@ -1401,7 +1586,9 @@ private fun AddonCardContent(
         Spacer(modifier = Modifier.height(NuvioTheme.spacing.sm))
         Text(
             text = addon.baseUrl,
-            style = MaterialTheme.typography.bodySmall,
+            style = MaterialTheme.typography.bodySmall.copy(
+                textDirection = addon.baseUrl.contentTextDirection()
+            ),
             color = NuvioTheme.colors.TextTertiary
         )
 
@@ -1412,8 +1599,4 @@ private fun AddonCardContent(
             color = NuvioTheme.colors.TextTertiary
         )
     }
-}
-
-private fun CatalogDescriptor.isSearchOnlyCatalog(): Boolean {
-    return extra.any { extra -> extra.name.equals("search", ignoreCase = true) && extra.isRequired }
 }

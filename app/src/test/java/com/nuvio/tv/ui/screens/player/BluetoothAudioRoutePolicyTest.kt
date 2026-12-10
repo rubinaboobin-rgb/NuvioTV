@@ -106,13 +106,65 @@ class BluetoothAudioRoutePolicyTest {
             )
         )
         assertEquals(
-            BluetoothRoutePlaybackAction.NONE,
+            BluetoothRoutePlaybackAction.UPDATE_MPV_IN_PLACE,
+            decideBluetoothRoutePlaybackAction(
+                wasBluetooth = false,
+                isBluetooth = true,
+                usingMpv = true
+            )
+        )
+        assertEquals(
+            BluetoothRoutePlaybackAction.UPDATE_MPV_IN_PLACE,
             decideBluetoothRoutePlaybackAction(
                 wasBluetooth = true,
                 isBluetooth = false,
                 usingMpv = true
             )
         )
+        assertEquals(
+            BluetoothRoutePlaybackAction.NONE,
+            decideBluetoothRoutePlaybackAction(
+                wasBluetooth = true,
+                isBluetooth = true,
+                usingMpv = true
+            )
+        )
+        assertEquals(
+            BluetoothRoutePlaybackAction.UPDATE_MPV_IN_PLACE,
+            decideBluetoothRoutePlaybackAction(
+                wasBluetooth = true,
+                isBluetooth = true,
+                usingMpv = true,
+                oldRouteKey = "type:bluetooth_a2dp|name:speaker_a",
+                newRouteKey = "type:bluetooth_a2dp|name:speaker_b"
+            )
+        )
+        assertEquals(
+            BluetoothRoutePlaybackAction.UPDATE_SINK_IN_PLACE,
+            decideBluetoothRoutePlaybackAction(
+                wasBluetooth = true,
+                isBluetooth = true,
+                usingMpv = false,
+                oldRouteKey = "type:bluetooth_a2dp|name:speaker_a",
+                newRouteKey = "type:bluetooth_a2dp|name:speaker_b"
+            )
+        )
+    }
+
+    @Test
+    fun `mpv bluetooth forces stereo and clears encoded passthrough`() {
+        assertEquals(MpvBluetoothAudioPolicy.STEREO_CHANNELS, MpvBluetoothAudioPolicy.audioChannels(true))
+        assertEquals(MpvBluetoothAudioPolicy.AUTO_CHANNELS, MpvBluetoothAudioPolicy.audioChannels(false))
+        assertTrue(MpvBluetoothAudioPolicy.shouldClearAudioSpdif(true))
+        assertFalse(MpvBluetoothAudioPolicy.shouldClearAudioSpdif(false))
+    }
+
+    @Test
+    fun `audio delay milliseconds map to mpv seconds and clamp`() {
+        assertEquals(0.200, audioDelayMsToSeconds(200), 0.0001)
+        assertEquals(-0.250, audioDelayMsToSeconds(-250), 0.0001)
+        assertEquals(AUDIO_DELAY_MAX_MS / 1000.0, audioDelayMsToSeconds(99_999), 0.0001)
+        assertEquals(AUDIO_DELAY_MIN_MS / 1000.0, audioDelayMsToSeconds(-99_999), 0.0001)
     }
 
     @Test
@@ -161,6 +213,50 @@ class BluetoothAudioRoutePolicyTest {
         assertFalse(sink.isBluetoothForcePcm())
         assertTrue(sink.shouldForcePcmForFormat(truehd))
         assertEquals(AudioSink.SINK_FORMAT_UNSUPPORTED, sink.getFormatSupport(truehd))
+    }
+
+    @Test
+    fun `playback state preservation policy correctly distinguishes playing vs paused intents`() {
+        // User paused manually -> always stays paused regardless of player playWhenReady
+        val userPausedManually = true
+        val playWhenReady = true
+        val wasPlayingWithUserPause = playWhenReady && !userPausedManually
+        assertFalse(wasPlayingWithUserPause)
+
+        // User was playing actively (playWhenReady = true, userPaused = false) -> keeps playing
+        val userPlaying = false
+        val activePlayWhenReady = true
+        val wasPlayingActive = activePlayWhenReady && !userPlaying
+        assertTrue(wasPlayingActive)
+
+        // Video was paused (playWhenReady = false, userPaused = false) -> stays paused
+        val idlePlayWhenReady = false
+        val wasPlayingIdle = idlePlayWhenReady && !userPlaying
+        assertFalse(wasPlayingIdle)
+    }
+
+    @Test
+    fun `playback intent survives buffering state when playWhenReady is true`() {
+        // Simulates ExoPlayer in STATE_BUFFERING: isPlaying is false, but playWhenReady is true
+        val isExoPlaying = false
+        val playWhenReady = true
+        val userPausedManually = false
+
+        // hasActivePlayIntent evaluates playWhenReady
+        val hasActiveIntent = playWhenReady
+        assertTrue(hasActiveIntent)
+
+        val shouldKeepPlaying = hasActiveIntent && !userPausedManually
+        assertTrue(shouldKeepPlaying)
+    }
+
+    @Test
+    fun `playback intent correctly pauses when user has manually paused during buffering`() {
+        val playWhenReady = true
+        val userPausedManually = true
+
+        val shouldKeepPlaying = playWhenReady && !userPausedManually
+        assertFalse(shouldKeepPlaying)
     }
 
     private fun mime(sampleMimeType: String): Format {

@@ -5,6 +5,12 @@
 
 package com.nuvio.tv.ui.screens.player
 
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+
+import android.view.KeyEvent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -43,6 +49,9 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -57,18 +66,29 @@ import androidx.tv.material3.Card
 import androidx.tv.material3.CardDefaults
 import com.nuvio.tv.domain.model.Stream
 import com.nuvio.tv.domain.model.Video
+import com.nuvio.tv.ui.theme.NuvioPrimitives
 import com.nuvio.tv.ui.theme.NuvioTheme
+import com.nuvio.tv.ui.components.FocusScrollingText
 import com.nuvio.tv.ui.components.LoadingIndicator
+import com.nuvio.tv.ui.components.SourceChipStatus
+import com.nuvio.tv.ui.screens.detail.EpisodeOptionsOverlay
+import com.nuvio.tv.ui.screens.detail.adjacentEpisode
 import com.nuvio.tv.ui.screens.detail.formatReleaseDate
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Visibility
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import coil3.request.transformations
 import androidx.compose.ui.platform.LocalContext
+import com.nuvio.tv.ui.util.contentTextDirection
 import com.nuvio.tv.ui.util.localizeEpisodeTitle
 import kotlinx.coroutines.delay
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch as coroutineLaunch
 import androidx.compose.ui.res.stringResource
 import com.nuvio.tv.R
 
@@ -84,6 +104,7 @@ internal fun EpisodesSidePanel(
     onSeasonSelected: (Int) -> Unit,
     onAddonFilterSelected: (String?) -> Unit,
     onEpisodeSelected: (Video) -> Unit,
+    onEpisodeManualPlay: (Video) -> Unit,
     onStreamSelected: (Stream) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -91,26 +112,12 @@ internal fun EpisodesSidePanel(
         uiState.showEpisodeStreams
     ) {
         try {
-            if (uiState.showEpisodeStreams) {
-                streamsFocusRequester.requestFocus()
-            } else {
+            if (!uiState.showEpisodeStreams) {
                 episodesFocusRequester.requestFocus()
             }
         } catch (_: Exception) {
             // Focus requester may not be ready yet
         }
-    }
-
-   
-    LaunchedEffect(
-        uiState.showEpisodeStreams,
-        uiState.isLoadingEpisodeStreams,
-        uiState.episodeFilteredStreams.isNotEmpty()
-    ) {
-        if (!uiState.showEpisodeStreams) return@LaunchedEffect
-        if (uiState.isLoadingEpisodeStreams) return@LaunchedEffect
-        if (uiState.episodeFilteredStreams.isEmpty()) return@LaunchedEffect
-        runCatching { streamsFocusRequester.requestFocus() }
     }
 
     // Right panel only (scrim is handled in PlayerScreen)
@@ -145,7 +152,6 @@ internal fun EpisodesSidePanel(
                 if (uiState.showEpisodeStreams) {
                     EpisodeStreamsView(
                         uiState = uiState,
-                        streamsFocusRequester = streamsFocusRequester,
                         onBackToEpisodes = onBackToEpisodes,
                         onReload = onReloadEpisodeStreams,
                         onAddonFilterSelected = onAddonFilterSelected,
@@ -156,7 +162,8 @@ internal fun EpisodesSidePanel(
                         uiState = uiState,
                         episodesFocusRequester = episodesFocusRequester,
                         onSeasonSelected = onSeasonSelected,
-                        onEpisodeSelected = onEpisodeSelected
+                        onEpisodeSelected = onEpisodeSelected,
+                        onEpisodeManualPlay = onEpisodeManualPlay
                     )
                 }
             }
@@ -167,13 +174,147 @@ internal fun EpisodesSidePanel(
 @Composable
 private fun EpisodeStreamsView(
     uiState: PlayerUiState,
-    streamsFocusRequester: FocusRequester,
     onBackToEpisodes: () -> Unit,
     onReload: () -> Unit,
     onAddonFilterSelected: (String?) -> Unit,
     onStreamSelected: (Stream) -> Unit
 ) {
-    // Streams for selected episode
+    val isRtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
+    val streamListState = rememberLazyListState()
+    var userMovedFromFirstResult by remember { mutableStateOf(false) }
+    var firstResultFocusAssigned by remember { mutableStateOf(false) }
+    var firstStreamFocusRequestId by remember { mutableStateOf(0) }
+    var listHasFocus by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    var focusJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    val backButtonFocusRequester = remember { FocusRequester() }
+
+    val orderedAddonNames = remember(uiState.episodeAvailableAddons, uiState.episodeSourceChips) {
+        buildList {
+            addAll(uiState.episodeAvailableAddons)
+            uiState.episodeSourceChips.forEach { if (it.name !in this) add(it.name) }
+        }
+    }
+    val refreshFocusRequester = remember { FocusRequester() }
+    val allFocusRequester = remember { FocusRequester() }
+    val addonFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
+    val chipFocusRequesters = remember(orderedAddonNames) {
+        // Remove stale entries for addons that no longer exist
+        addonFocusRequesters.keys.retainAll(orderedAddonNames.toSet())
+        buildList {
+            add(refreshFocusRequester)
+            add(allFocusRequester)
+            orderedAddonNames.forEach { addon ->
+                add(addonFocusRequesters.getOrPut(addon) { FocusRequester() })
+            }
+        }
+    }
+
+    val streamKeys = remember(uiState.episodeFilteredStreams) {
+        val seen = mutableMapOf<String, Int>()
+        uiState.episodeFilteredStreams.map { stream ->
+            val base = stream.stableKey(0)
+            val count = seen.getOrDefault(base, 0)
+            seen[base] = count + 1
+            stream.stableKey(count)
+        }
+    }
+    val firstStreamKey = streamKeys.firstOrNull()
+    val streamFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
+    streamKeys.forEach { key ->
+        streamFocusRequesters.getOrPut(key) { FocusRequester() }
+    }
+    var firstCardHasFocus by remember(firstStreamKey) { mutableStateOf(false) }
+
+    var focusedStreamKey by remember { mutableStateOf<String?>(null) }
+    var backButtonHasFocus by remember { mutableStateOf(false) }
+    var chipsHasFocus by remember { mutableStateOf(false) }
+
+    LaunchedEffect(streamKeys, focusedStreamKey, userMovedFromFirstResult) {
+        if (!userMovedFromFirstResult) return@LaunchedEffect
+        val key = focusedStreamKey ?: return@LaunchedEffect
+        val newIndex = streamKeys.indexOf(key)
+        if (newIndex < 0) return@LaunchedEffect
+        val firstVisible = streamListState.firstVisibleItemIndex
+        val lastVisible = streamListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: firstVisible
+        if (newIndex < firstVisible || newIndex > lastVisible) {
+            streamListState.scrollToItem(newIndex)
+        }
+        if (backButtonHasFocus || chipsHasFocus) return@LaunchedEffect
+        val requester = streamFocusRequesters[key]
+        if (requester != null) {
+            withFrameNanos { }
+            runCatching { requester.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(uiState.isLoadingEpisodeStreams, firstStreamKey, userMovedFromFirstResult, firstResultFocusAssigned) {
+        if (!uiState.isLoadingEpisodeStreams && firstStreamKey != null &&
+            !userMovedFromFirstResult && !firstResultFocusAssigned
+        ) {
+            firstResultFocusAssigned = true
+            firstStreamFocusRequestId += 1
+        }
+    }
+
+    var trackedFirstStreamKey by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(firstStreamKey, uiState.episodeSelectedAddonFilter, listHasFocus) {
+        if (uiState.episodeSelectedAddonFilter != null) {
+            trackedFirstStreamKey = firstStreamKey
+            return@LaunchedEffect
+        }
+        if (firstStreamKey != null && trackedFirstStreamKey != null &&
+            firstStreamKey != trackedFirstStreamKey &&
+            listHasFocus && !userMovedFromFirstResult
+        ) {
+            firstStreamFocusRequestId += 1
+        }
+        trackedFirstStreamKey = firstStreamKey
+    }
+
+    LaunchedEffect(firstStreamFocusRequestId) {
+        val requestedKey = firstStreamKey
+        if (firstStreamFocusRequestId <= 0 || requestedKey == null) return@LaunchedEffect
+        streamListState.scrollToItem(0)
+        repeat(30) {
+            withFrameNanos { }
+            if (firstCardHasFocus) return@LaunchedEffect
+            runCatching { streamFocusRequesters.getValue(requestedKey).requestFocus() }
+        }
+    }
+
+    val chipListState = rememberLazyListState()
+    fun requestChipFocus(index: Int) {
+        if (index !in chipFocusRequesters.indices) return
+        userMovedFromFirstResult = true
+        focusJob?.cancel()
+        focusJob = scope.coroutineLaunch {
+            withFrameNanos { }
+            chipListState.focusChip(index, chipFocusRequesters)
+        }
+    }
+
+    fun onAddonFilterSelectedGuarded(addon: String?) {
+        userMovedFromFirstResult = true
+        val targetRequester = if (addon == null) {
+            chipFocusRequesters.getOrNull(1)
+        } else {
+            addonFocusRequesters[addon]
+        }
+        focusJob?.cancel()
+        // Focus the chip before the results change: once the focused card is gone,
+        // Compose would otherwise park focus on another chip first.
+        focusJob = scope.coroutineLaunch(start = CoroutineStart.UNDISPATCHED) {
+            chipListState.focusChip(chipFocusRequesters.indexOf(targetRequester), chipFocusRequesters)
+        }
+        onAddonFilterSelected(addon)
+    }
+
+    LaunchedEffect(uiState.episodeSelectedAddonFilter) {
+        streamListState.scrollToItem(0)
+    }
+
+    // --- Header ---
     Row(
         horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md),
         verticalAlignment = Alignment.CenterVertically
@@ -181,12 +322,20 @@ private fun EpisodeStreamsView(
         DialogButton(
             text = stringResource(R.string.episodes_panel_back),
             onClick = onBackToEpisodes,
-            isPrimary = false
-        )
-        DialogButton(
-            text = stringResource(R.string.episodes_panel_reload),
-            onClick = onReload,
-            isPrimary = false
+            isPrimary = false,
+            modifier = Modifier
+                .focusRequester(backButtonFocusRequester)
+                .onFocusChanged { backButtonHasFocus = it.isFocused }
+                .onKeyEvent { event ->
+                    if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
+                        event.key == androidx.compose.ui.input.key.Key.DirectionDown
+                    ) {
+                        val activeIdx = if (uiState.episodeSelectedAddonFilter == null) 1
+                            else (orderedAddonNames.indexOf(uiState.episodeSelectedAddonFilter) + 2).coerceAtLeast(1)
+                        requestChipFocus(activeIdx)
+                        true
+                    } else false
+                }
         )
 
         val season = uiState.episodeStreamsSeason
@@ -209,20 +358,39 @@ private fun EpisodeStreamsView(
 
     Spacer(modifier = Modifier.height(NuvioTheme.spacing.lg))
 
+    // --- Filter chips ---
     AnimatedVisibility(
-        visible = !uiState.isLoadingEpisodeStreams && uiState.episodeAvailableAddons.isNotEmpty(),
+        visible = uiState.episodeSourceChips.isNotEmpty() || uiState.episodeAvailableAddons.isNotEmpty(),
         enter = fadeIn(animationSpec = tween(200)),
         exit = fadeOut(animationSpec = tween(120))
     ) {
-        AddonFilterChips(
-            addons = uiState.episodeAvailableAddons,
-            selectedAddon = uiState.episodeSelectedAddonFilter,
-            onAddonSelected = onAddonFilterSelected
-        )
+        Box(modifier = Modifier.onFocusChanged { chipsHasFocus = it.hasFocus }) {
+            AddonFilterChips(
+                addons = uiState.episodeAvailableAddons,
+                sourceChips = uiState.episodeSourceChips,
+                selectedAddon = uiState.episodeSelectedAddonFilter,
+                isStillFetching = uiState.isLoadingEpisodeStreams ||
+                    uiState.episodeSourceChips.any { it.status == SourceChipStatus.LOADING },
+                onRefresh = {
+                    userMovedFromFirstResult = false
+                    firstResultFocusAssigned = false
+                    onReload()
+                },
+                onAddonSelected = { onAddonFilterSelected(it) },
+                externalFocusRequesters = chipFocusRequesters,
+                externalOrderedNames = orderedAddonNames,
+                chipListState = chipListState,
+                onUpKey = {
+                    try { backButtonFocusRequester.requestFocus() } catch (_: Exception) {}
+                },
+                debugTag = "EpisodeSidePanel"
+            )
+        }
     }
 
     Spacer(modifier = Modifier.height(NuvioTheme.spacing.lg))
 
+    // --- Content ---
     when {
         uiState.isLoadingEpisodeStreams -> {
             Box(
@@ -252,20 +420,89 @@ private fun EpisodeStreamsView(
         }
 
         else -> {
+            val lastKeyRepeatDispatchRef = remember { java.util.concurrent.atomic.AtomicLong(0L) }
+
             LazyColumn(
+                state = streamListState,
                 verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm),
                 contentPadding = PaddingValues(top = NuvioTheme.spacing.xs),
-                modifier = Modifier.fillMaxHeight()
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .onFocusChanged { listHasFocus = it.hasFocus }
+                    .onKeyEvent { event ->
+                        if (event.nativeKeyEvent.action != KeyEvent.ACTION_DOWN) return@onKeyEvent false
+
+                        if (event.nativeKeyEvent.repeatCount > 0) {
+                            val now = android.os.SystemClock.uptimeMillis()
+                            if (now - lastKeyRepeatDispatchRef.get() < 112L) return@onKeyEvent true
+                            lastKeyRepeatDispatchRef.set(now)
+                        }
+
+                        if (event.key == androidx.compose.ui.input.key.Key.DirectionDown) {
+                            userMovedFromFirstResult = true
+                        }
+
+                        if (orderedAddonNames.isEmpty()) return@onKeyEvent false
+                        val allOptions = listOf<String?>(null) + orderedAddonNames
+                        val currentIdx = allOptions.indexOf(uiState.episodeSelectedAddonFilter)
+                        when (event.key) {
+                            androidx.compose.ui.input.key.Key.DirectionLeft -> {
+                                if (isRtl) {
+                                    if (currentIdx < allOptions.lastIndex) {
+                                        onAddonFilterSelectedGuarded(allOptions[currentIdx + 1])
+                                        true
+                                    } else { true }
+                                } else {
+                                    if (currentIdx > 0) {
+                                        onAddonFilterSelectedGuarded(allOptions[currentIdx - 1])
+                                        true
+                                    } else {
+                                        true
+                                    }
+                                }
+                            }
+                            androidx.compose.ui.input.key.Key.DirectionRight -> {
+                                if (isRtl) {
+                                    if (currentIdx > 0) {
+                                        onAddonFilterSelectedGuarded(allOptions[currentIdx - 1])
+                                        true
+                                    } else {
+                                        true
+                                    }
+                                } else {
+                                    if (currentIdx < allOptions.lastIndex) {
+                                        onAddonFilterSelectedGuarded(allOptions[currentIdx + 1])
+                                        true
+                                    } else { true }
+                                }
+                            }
+                            else -> false
+                        }
+                    }
             ) {
-                items(uiState.episodeFilteredStreams) { stream ->
+                itemsIndexed(uiState.episodeFilteredStreams, key = { index, _ ->
+                    streamKeys[index]
+                }) { index, stream ->
                     StreamItem(
                         stream = stream,
-                        focusRequester = streamsFocusRequester,
-                        requestInitialFocus = stream == uiState.episodeFilteredStreams.firstOrNull(),
+                        focusRequester = streamFocusRequesters.getValue(streamKeys[index]),
                         showFileSizeBadges = uiState.showFileSizeBadges,
                         showAddonLogo = uiState.showAddonLogo,
                         badgePlacement = uiState.streamBadgePlacement,
-                        onClick = { onStreamSelected(stream) }
+                        onClick = { onStreamSelected(stream) },
+                        onFocusChanged = { focused ->
+                            if (focused) {
+                                focusedStreamKey = streamKeys[index]
+                            }
+                            if (index == 0) {
+                                firstCardHasFocus = focused
+                            }
+                        },
+                        onUpKey = if (index == 0 && chipFocusRequesters.isNotEmpty()) {{
+                            val idx = if (uiState.episodeSelectedAddonFilter == null) 1
+                                      else orderedAddonNames.indexOf(uiState.episodeSelectedAddonFilter) + 2
+                            requestChipFocus(idx)
+                        }} else null
                     )
                 }
             }
@@ -278,10 +515,20 @@ private fun EpisodesListView(
     uiState: PlayerUiState,
     episodesFocusRequester: FocusRequester,
     onSeasonSelected: (Int) -> Unit,
-    onEpisodeSelected: (Video) -> Unit
+    onEpisodeSelected: (Video) -> Unit,
+    onEpisodeManualPlay: (Video) -> Unit
 ) {
     val seasonTabFocusRequester = remember { FocusRequester() }
     val episodesListState = rememberLazyListState()
+    var seasonTabsFocused by remember { mutableStateOf(false) }
+    var detailsEpisode by remember { mutableStateOf<Video?>(null) }
+    val isEpisodeWatched: (Video) -> Boolean = { episode ->
+        val episodeKey = episode.season?.let { s -> episode.episode?.let { e -> s to e } }
+        episodeKey != null && (
+            uiState.episodeWatchProgressMap[episodeKey]?.isCompleted() == true ||
+                uiState.watchedEpisodeKeys.contains(episodeKey)
+            )
+    }
     val lastOpenedEpisodeIndex = remember(
         uiState.episodes,
         uiState.episodeStreamsForVideoId
@@ -306,6 +553,8 @@ private fun EpisodesListView(
         }
         runCatching {
             episodesListState.scrollToItem(targetIndex)
+            // Focusing a tab loads its season and re-runs this effect, so pulling focus down here would drag the user off the tab row while browsing.
+            if (seasonTabsFocused) return@runCatching
             delay(32)
             episodesFocusRequester.requestFocus()
         }
@@ -340,14 +589,23 @@ private fun EpisodesListView(
         }
 
         else -> {
+            val sortedSeasons = remember(uiState.episodesAvailableSeasons) {
+                val regular = uiState.episodesAvailableSeasons.filter { it > 0 }.sorted()
+                val specials = uiState.episodesAvailableSeasons.filter { it == 0 }
+                regular + specials
+            }
+
             Column(modifier = Modifier.fillMaxHeight()) {
-                if (uiState.episodesAvailableSeasons.isNotEmpty()) {
-                    EpisodesSeasonTabs(
-                        seasons = uiState.episodesAvailableSeasons,
-                        selectedSeason = uiState.episodesSelectedSeason,
-                        selectedTabFocusRequester = seasonTabFocusRequester,
-                        onSeasonSelected = onSeasonSelected
-                    )
+                if (sortedSeasons.isNotEmpty()) {
+                    // hasFocus covers the whole row, so this stays true while moving between tabs and clears only once focus leaves for the list.
+                    Box(modifier = Modifier.onFocusChanged { seasonTabsFocused = it.hasFocus }) {
+                        EpisodesSeasonTabs(
+                            seasons = sortedSeasons,
+                            selectedSeason = uiState.episodesSelectedSeason,
+                            selectedTabFocusRequester = seasonTabFocusRequester,
+                            onSeasonSelected = onSeasonSelected
+                        )
+                    }
 
                     Spacer(modifier = Modifier.height(NuvioTheme.spacing.md))
                 }
@@ -368,28 +626,62 @@ private fun EpisodesListView(
                             currentEpisodeIndex >= 0 -> isCurrent
                             else -> index == 0
                         }
-                        val episodeKey = episode.season?.let { s ->
-                            episode.episode?.let { e -> s to e }
-                        }
-                        val isWatched = episodeKey != null && (
-                            uiState.episodeWatchProgressMap[episodeKey]?.isCompleted() == true ||
-                            uiState.watchedEpisodeKeys.contains(episodeKey)
-                        )
                         EpisodeItem(
                             episode = episode,
                             isCurrent = isCurrent,
-                            isWatched = isWatched,
+                            isWatched = isEpisodeWatched(episode),
                             blurUnwatched = uiState.blurUnwatchedEpisodes,
                             focusRequester = episodesFocusRequester,
                             requestInitialFocus = requestInitialFocus,
-                            onClick = { onEpisodeSelected(episode) }
+                            availableSeasons = sortedSeasons,
+                            currentSeason = uiState.episodesSelectedSeason,
+                            onSeasonNavigate = onSeasonSelected,
+                            onPreviousFromFirstSeason = {
+                                runCatching { seasonTabFocusRequester.requestFocus() }.isSuccess
+                            },
+                            onClick = { onEpisodeSelected(episode) },
+                            onLongClick = { detailsEpisode = episode }
                         )
                     }
                 }
             }
         }
     }
+
+    detailsEpisode?.let { episode ->
+        EpisodeOptionsOverlay(
+            episode = episode,
+            isWatched = isEpisodeWatched(episode),
+            blurUnwatchedEpisodes = uiState.blurUnwatchedEpisodes,
+            style = uiState.episodeOptionsOverlayStyle,
+            isPending = false,
+            showWatchedActions = false,
+            isCurrentlyPlaying = episode.season == uiState.currentSeason &&
+                episode.episode == uiState.currentEpisode,
+            showPlayManually = episode.season != uiState.currentSeason ||
+                episode.episode != uiState.currentEpisode,
+            onDismiss = { detailsEpisode = null },
+            onNavigateEpisode = { step ->
+                adjacentEpisode(uiState.episodes, episode, step)?.let { detailsEpisode = it }
+            },
+            onPlay = {
+                detailsEpisode = null
+                onEpisodeSelected(episode)
+            },
+            onPlayManually = {
+                detailsEpisode = null
+                onEpisodeManualPlay(episode)
+            },
+            onToggleWatched = {}
+        )
+    }
 }
+
+// The panel clips descriptions to two lines, so it starts revealing the rest a little sooner than the default.
+private const val EpisodeDescriptionScrollDelayMillis = 5000L
+
+// Matches the debounce the details screen uses for the same focus-driven season switch.
+private const val SeasonFocusSelectDelayMillis = 150L
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -399,31 +691,60 @@ private fun EpisodesSeasonTabs(
     selectedTabFocusRequester: FocusRequester,
     onSeasonSelected: (Int) -> Unit
 ) {
-    val sortedSeasons = remember(seasons) {
-        val regular = seasons.filter { it > 0 }.sorted()
-        val specials = seasons.filter { it == 0 }
-        regular + specials
+    val seasonTabsListState = rememberLazyListState()
+    // Falls back to the first tab for an unknown season, so the focus requester always has a tab to attach to.
+    val focusEntryIndex = remember(seasons, selectedSeason) {
+        seasons.indexOf(selectedSeason).coerceAtLeast(0)
+    }
+
+    LaunchedEffect(selectedSeason, seasons) {
+        val targetIndex = seasons.indexOf(selectedSeason)
+        if (seasonTabsListState.layoutInfo.visibleItemsInfo.any { it.index == targetIndex }) return@LaunchedEffect
+        if (targetIndex >= 0) {
+            runCatching { seasonTabsListState.animateScrollToItem(targetIndex) }
+        }
+    }
+
+    // Debounced so holding the D-pad across the row does not load every season it passes through.
+    var pendingSeason by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(pendingSeason) {
+        val target = pendingSeason ?: return@LaunchedEffect
+        delay(SeasonFocusSelectDelayMillis)
+        onSeasonSelected(target)
+        pendingSeason = null
     }
 
     LazyRow(
+        state = seasonTabsListState,
         modifier = Modifier
             .fillMaxWidth()
-            .focusRestorer(),
+            .focusRestorer(selectedTabFocusRequester),
         horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md),
         contentPadding = PaddingValues(horizontal = NuvioTheme.spacing.xs, vertical = NuvioTheme.spacing.xs)
     ) {
-        items(sortedSeasons, key = { it }) { season ->
+        itemsIndexed(seasons, key = { _, season -> season }) { index, season ->
             val isSelected = selectedSeason == season
             var isFocused by remember { mutableStateOf(false) }
 
             Card(
                 onClick = { onSeasonSelected(season) },
                 modifier = Modifier
-                    .then(if (isSelected) Modifier.focusRequester(selectedTabFocusRequester) else Modifier)
-                    .onFocusChanged { isFocused = it.isFocused },
+                    .then(if (index == focusEntryIndex) Modifier.focusRequester(selectedTabFocusRequester) else Modifier)
+                    .semantics {
+                        role = Role.Tab
+                        this.selected = isSelected
+                    }
+                    .onFocusChanged {
+                        isFocused = it.isFocused
+                        if (it.isFocused && season != selectedSeason) pendingSeason = season
+                    }
+                    .semantics {
+                        role = Role.Tab
+                        this.selected = isSelected
+                    },
                 shape = CardDefaults.shape(shape = RoundedCornerShape(NuvioTheme.spacing.xl)),
                 colors = CardDefaults.colors(
-                    containerColor = if (isSelected) Color(0xFFF5F5F5) else NuvioTheme.colors.BackgroundCard,
+                    containerColor = if (isSelected) NuvioPrimitives.neutral100 else NuvioTheme.colors.BackgroundCard,
                     focusedContainerColor = if (isSelected) Color.White else NuvioTheme.colors.Secondary
                 ),
                 border = CardDefaults.border(
@@ -432,7 +753,7 @@ private fun EpisodesSeasonTabs(
                         shape = RoundedCornerShape(NuvioTheme.spacing.xl)
                     ),
                     focusedBorder = Border(
-                        border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                        border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
                         shape = RoundedCornerShape(NuvioTheme.spacing.xl)
                     )
                 ),
@@ -461,9 +782,16 @@ private fun EpisodeItem(
     blurUnwatched: Boolean = false,
     focusRequester: FocusRequester,
     requestInitialFocus: Boolean,
-    onClick: () -> Unit
+    availableSeasons: List<Int> = emptyList(),
+    currentSeason: Int? = null,
+    onSeasonNavigate: (Int) -> Unit = {},
+    onPreviousFromFirstSeason: () -> Boolean = { false },
+    onClick: () -> Unit,
+    onLongClick: () -> Unit = {}
 ) {
-    val shouldBlur = blurUnwatched && !isWatched && !isCurrent
+    val shouldBlur = blurUnwatched && !isWatched
+    var isFocused by remember { mutableStateOf(false) }
+    val isRtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
     val context = LocalContext.current
     val episodeTitle = episode.title.localizeEpisodeTitle(context).ifBlank { context.getString(R.string.episodes_episode) }
     val formattedDate = remember(episode.released) {
@@ -481,16 +809,58 @@ private fun EpisodeItem(
 
     Card(
         onClick = onClick,
+        onLongClick = onLongClick,
         modifier = Modifier
             .fillMaxWidth()
-            .then(if (requestInitialFocus) Modifier.focusRequester(focusRequester) else Modifier),
+            .then(if (requestInitialFocus) Modifier.focusRequester(focusRequester) else Modifier)
+            .onFocusChanged { isFocused = it.isFocused }
+            .onPreviewKeyEvent { keyEvent ->
+                if (keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
+                    // In RTL, DPAD_LEFT visually moves toward later items and
+                    // DPAD_RIGHT toward earlier items (mirrors the season tabs row).
+                    val isPreviousKey = if (isRtl) {
+                        keyEvent.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+                    } else {
+                        keyEvent.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                    }
+                    val isNextKey = if (isRtl) {
+                        keyEvent.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                    } else {
+                        keyEvent.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+                    }
+
+                    if (isPreviousKey) {
+                        // Navigate to previous season
+                        if (currentSeason != null && availableSeasons.isNotEmpty()) {
+                            val currentIndex = availableSeasons.indexOf(currentSeason)
+                            if (currentIndex > 0) {
+                                val previousSeason = availableSeasons[currentIndex - 1]
+                                onSeasonNavigate(previousSeason)
+                                return@onPreviewKeyEvent true
+                            }
+                            if (onPreviousFromFirstSeason()) return@onPreviewKeyEvent true
+                        }
+                    } else if (isNextKey) {
+                        // Navigate to next season
+                        if (currentSeason != null && availableSeasons.isNotEmpty()) {
+                            val currentIndex = availableSeasons.indexOf(currentSeason)
+                            if (currentIndex < availableSeasons.size - 1) {
+                                val nextSeason = availableSeasons[currentIndex + 1]
+                                onSeasonNavigate(nextSeason)
+                                return@onPreviewKeyEvent true
+                            }
+                        }
+                    }
+                }
+                false
+            },
         colors = CardDefaults.colors(
             containerColor = NuvioTheme.colors.BackgroundCard,
             focusedContainerColor = NuvioTheme.colors.FocusBackground
         ),
         border = CardDefaults.border(
             focusedBorder = Border(
-                border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
                 shape = RoundedCornerShape(NuvioTheme.radii.xl)
             )
         ),
@@ -551,13 +921,30 @@ private fun EpisodeItem(
                             .padding(6.dp)
                             .size(22.dp)
                             .clip(RoundedCornerShape(11.dp))
-                            .background(NuvioTheme.colors.Primary),
+                            .background(Color.Black.copy(alpha = 0.7f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Visibility,
+                            contentDescription = stringResource(R.string.cd_current),
+                            tint = NuvioTheme.colors.Primary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                } else if (isWatched) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .size(22.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(Color.Black.copy(alpha = 0.7f)),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Default.Check,
-                            contentDescription = stringResource(R.string.cd_current),
-                            tint = Color.White,
+                            contentDescription = null,
+                            tint = NuvioTheme.colors.Primary,
                             modifier = Modifier.size(14.dp)
                         )
                     }
@@ -586,12 +973,15 @@ private fun EpisodeItem(
                 }
 
                 episode.overview?.takeIf { it.isNotBlank() }?.let {
-                    Text(
+                    FocusScrollingText(
                         text = it,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = NuvioTheme.extendedColors.textSecondary,
+                        focused = isFocused,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            textDirection = it.contentTextDirection()
+                        ),
                         maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                        color = NuvioTheme.extendedColors.textSecondary,
+                        startDelayMillis = EpisodeDescriptionScrollDelayMillis
                     )
                 }
             }

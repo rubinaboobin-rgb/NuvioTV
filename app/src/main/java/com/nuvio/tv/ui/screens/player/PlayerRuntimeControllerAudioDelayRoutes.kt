@@ -15,21 +15,49 @@ private const val AUDIO_ROUTE_CHANGE_DEBOUNCE_MS = 700L
 internal enum class BluetoothRoutePlaybackAction {
     NONE,
     UPDATE_SINK_IN_PLACE,
+    UPDATE_MPV_IN_PLACE,
 }
 
 /**
- * Bluetooth connect/disconnect must never rebuild ExoPlayer: that restarts video from a
- * seek point and shows the loading overlay. Update the PCM/passthrough sink policy in place.
+ * Bluetooth connect/disconnect must never rebuild the player: that restarts video from a
+ * seek point and shows the loading overlay. Update PCM/passthrough (Exo) or stereo/delay
+ * (MPV) on the live engine instead.
  */
 internal fun decideBluetoothRoutePlaybackAction(
     wasBluetooth: Boolean,
     isBluetooth: Boolean,
-    usingMpv: Boolean
+    usingMpv: Boolean,
+    oldRouteKey: String? = null,
+    newRouteKey: String? = null
 ): BluetoothRoutePlaybackAction {
-    if (usingMpv || wasBluetooth == isBluetooth) {
+    val bluetoothStateChanged = wasBluetooth != isBluetooth
+    val bluetoothDeviceChanged = isBluetooth &&
+        !oldRouteKey.isNullOrBlank() &&
+        !newRouteKey.isNullOrBlank() &&
+        oldRouteKey != newRouteKey
+    if (!bluetoothStateChanged && !bluetoothDeviceChanged) {
         return BluetoothRoutePlaybackAction.NONE
     }
-    return BluetoothRoutePlaybackAction.UPDATE_SINK_IN_PLACE
+    return if (usingMpv) {
+        BluetoothRoutePlaybackAction.UPDATE_MPV_IN_PLACE
+    } else {
+        BluetoothRoutePlaybackAction.UPDATE_SINK_IN_PLACE
+    }
+}
+
+internal object MpvBluetoothAudioPolicy {
+    const val STEREO_CHANNELS = "stereo"
+    const val AUTO_CHANNELS = "auto"
+
+    fun audioChannels(isBluetooth: Boolean): String {
+        return if (isBluetooth) STEREO_CHANNELS else AUTO_CHANNELS
+    }
+
+    fun shouldClearAudioSpdif(isBluetooth: Boolean): Boolean = isBluetooth
+}
+
+internal fun audioDelayMsToSeconds(delayMs: Int): Double {
+    return delayMs.coerceIn(AUDIO_DELAY_MIN_MS, AUDIO_DELAY_MAX_MS) / 1000.0
 }
 
 internal suspend fun PlayerRuntimeController.applyStoredAudioDelayForCurrentRouteIfEnabled() {
@@ -39,10 +67,12 @@ internal suspend fun PlayerRuntimeController.applyStoredAudioDelayForCurrentRout
     currentAudioOutputRoute = route
 
     val storedDelayMs = audioDelayRouteDataStore.loadDelayMs(route.key) ?: 0
-    applyAudioDelay(storedDelayMs, persistForCurrentRoute = false)
+    audioDelayParts = audioDelayParts.withDevice(storedDelayMs)
+    applyEffectiveAudioDelay()
     Log.d(
         PlayerRuntimeController.TAG,
-        "Applied audio delay ${storedDelayMs}ms for route=${route.key}"
+        "Applied audio delay ${storedDelayMs}ms (+${audioDelayParts.streamMs}ms from stream, " +
+            "${audioDelayParts.sessionAdjustMs}ms manual on stream) for route=${route.key}"
     )
 }
 
@@ -124,7 +154,9 @@ private fun PlayerRuntimeController.onAudioOutputRouteMaybeChanged(
             decideBluetoothRoutePlaybackAction(
                 wasBluetooth = wasBluetooth,
                 isBluetooth = isBluetooth,
-                usingMpv = isUsingMpvEngine()
+                usingMpv = isUsingMpvEngine(),
+                oldRouteKey = oldRoute?.key,
+                newRouteKey = (newRoute ?: currentAudioOutputRoute)?.key
             )
         ) {
             BluetoothRoutePlaybackAction.NONE -> {
@@ -142,17 +174,33 @@ private fun PlayerRuntimeController.onAudioOutputRouteMaybeChanged(
                 )
                 applyBluetoothAudioRouteInPlace(isBluetooth)
             }
+            BluetoothRoutePlaybackAction.UPDATE_MPV_IN_PLACE -> {
+                Log.i(
+                    PlayerRuntimeController.TAG,
+                    "Bluetooth media route changed $wasBluetooth → $isBluetooth after device $reason; " +
+                        "updating MPV stereo/delay in place (player stays running)"
+                )
+                applyMpvBluetoothAudioRouteInPlace(isBluetooth)
+            }
         }
     }
 }
 
 internal fun PlayerRuntimeController.applyBluetoothAudioRouteInPlace(isBluetooth: Boolean) {
+    val wasPlaying = hasActivePlayIntent() && !userPausedManually
     val sink = playbackSpeedAwareAudioSink
     if (sink != null && sink.isBluetoothForcePcm() == isBluetooth) {
         Log.d(
             PlayerRuntimeController.TAG,
-            "Bluetooth PCM policy already $isBluetooth; leaving player running"
+            "Bluetooth PCM policy already $isBluetooth; " +
+                if (wasPlaying) "player keeps running" else "player stays paused"
         )
+        if (!wasPlaying || userPausedManually) {
+            _exoPlayer?.let { player ->
+                player.playWhenReady = false
+                player.pause()
+            }
+        }
         return
     }
 
@@ -175,13 +223,31 @@ internal fun PlayerRuntimeController.applyBluetoothAudioRouteInPlace(isBluetooth
             outputChannels.channelCount
         )
         ffmpegAudioRenderer?.setDownmixNormalizationEnabled(!settings.maintainOriginalAudioOnDownmix)
+        ffmpegAudioRenderer?.setLfeMixLevel(settings.downmixLfeLevel.level)
     } else {
         ffmpegAudioRenderer?.setAudioOutputChannels(null, 0)
         ffmpegAudioRenderer?.setDownmixNormalizationEnabled(false)
+        ffmpegAudioRenderer?.setLfeMixLevel(0f)
     }
 
     sink?.notifyAudioProcessingRequirementChanged()
     _exoPlayer?.let { player ->
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().build()
+        if (!wasPlaying || userPausedManually) {
+            player.playWhenReady = false
+            player.pause()
+        }
+    }
+}
+
+internal fun PlayerRuntimeController.applyMpvBluetoothAudioRouteInPlace(isBluetooth: Boolean) {
+    val view = mpvView ?: return
+    val wasPlaying = hasActivePlayIntent() && !userPausedManually
+    view.applyBluetoothAudioRoute(isBluetooth, reloadOutput = true)
+    // ao-reload can drop live properties; re-pin the current per-route delay.
+    view.setAudioDelayMs(_uiState.value.audioDelayMs)
+    view.applyAudioAmplificationDb(_uiState.value.audioAmplificationDb)
+    if (!wasPlaying || userPausedManually) {
+        view.setPaused(true)
     }
 }
