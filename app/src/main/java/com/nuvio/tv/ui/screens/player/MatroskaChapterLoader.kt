@@ -242,21 +242,21 @@ internal object MatroskaChapterLoader {
 
                 override fun onResponse(call: Call, response: Response) {
                     val result = try {
-                        response.use { res ->
+                        response.body.use { body ->
                             when {
-                                res.code == 206 || (res.code == 200 && start == 0L) -> {
-                                    val bytes = res.body.byteStream().use { input -> input.readNBytesCompat(length) }
+                                response.code == 206 || (response.code == 200 && start == 0L) -> {
+                                    val bytes = body?.byteStream()?.readNBytesCompat(length)
                                     if (bytes == null) {
                                         RangeFetchResult.TransientFailure("empty_body")
                                     } else {
-                                        RangeFetchResult.Success(bytes, res.request.url.toString())
+                                        RangeFetchResult.Success(bytes, response.request.url.toString())
                                     }
                                 }
-                                res.code == 429 || res.code == 408 || res.code in 500..599 -> {
-                                    RangeFetchResult.TransientFailure("http_${res.code}")
+                                response.code == 429 || response.code == 408 || response.code in 500..599 -> {
+                                    RangeFetchResult.TransientFailure("http_${response.code}")
                                 }
                                 else -> {
-                                    RangeFetchResult.PermanentFailure("http_${res.code}")
+                                    RangeFetchResult.PermanentFailure("http_${response.code}")
                                 }
                             }
                         }
